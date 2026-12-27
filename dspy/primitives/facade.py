@@ -48,7 +48,9 @@ from pydantic.json_schema import GenerateJsonSchema
 import dspy
 from dspy._vendor.lm15 import serde
 from dspy.adapters.decision import resolve_adapter
+from dspy.adapters.types import Audio, File, Image  # noqa: F401 (for _loaded_class)
 from dspy.adapters.types.decision import Choice, Noul, Score
+from dspy.adapters.types.document import Document  # noqa: F401 (for _loaded_class)
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import _get_adapter, parse_value
 from dspy.clients.base_lm import BaseLM
@@ -315,6 +317,7 @@ class _NestedInterpreter:
         self._events: queue.Queue = queue.Queue()
         self._replies: queue.Queue = queue.Queue()
         self._busy = False
+        self._waiting = False  # whether a thread is waiting for the running code, in _next
 
     def execute(self, code: str, variables: dict, tools: dict[str, dict], output_fields: list | None) -> dict:
         if self._busy:
@@ -338,12 +341,14 @@ class _NestedInterpreter:
         return self._next()
 
     def close(self) -> None:
-        if self._busy:
-            self._replies.put(_CancelCall)
-            while self._next().get("call"):
-                self._replies.put(_CancelCall)
+        # Never read the events here: a thread still waiting in _next would take the one this waits for.
+        self._replies.put(_CancelCall)
         try:
-            self._thread.submit(self.interpreter.shutdown).result()
+            if self._waiting:
+                # The parent sandbox stopped, as at a timeout, while this code still runs: stop the code too.
+                self.interpreter.shutdown()
+            else:
+                self._thread.submit(self.interpreter.shutdown).result()
         finally:
             self._thread.shutdown()
 
@@ -354,7 +359,11 @@ class _NestedInterpreter:
             self._events.put(("error", e))
 
     def _next(self) -> dict:
-        kind, value = self._events.get()
+        self._waiting = True
+        try:
+            kind, value = self._events.get()
+        finally:
+            self._waiting = False
         if kind == "call":
             return {"call": value}
         self._busy = False
@@ -373,6 +382,7 @@ class _NestedInterpreter:
             self._events.put(("call", call))
             reply = self._replies.get()
             if reply is _CancelCall:
+                self._replies.put(_CancelCall)  # no later call will be answered either
                 raise CodeInterpreterError(f"The sandbox that owns {name!r} stopped before answering the call.")
             if "error" in reply:
                 raise RuntimeError(reply["error"])
@@ -921,7 +931,8 @@ def _import_path(t: Any) -> str | None:
 def _loaded_class(path: str) -> type:
     """The class ``path`` names in a module the host has already imported, as a type a signature recorded in the
     sandbox names (``dspy.Reasoning``, ``decimal.Decimal``, ``dspy.ToolCalls.ToolCall``...) resolves on the host:
-    without importing anything."""
+    without importing anything. dspy's own types load on first use, so this module imports them up front, before any
+    sandboxed code runs."""
     parts = path.split(".")
     split = next((n for n in range(len(parts) - 1, 0, -1) if ".".join(parts[:n]) in sys.modules), 0)
     module = ".".join(parts[:split])
